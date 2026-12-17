@@ -1,0 +1,24 @@
+# Python and Jupyter
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local environments and credentials
+.venv/
+venv/
+.env
+.env.*
+
+# Data, caches, checkpoints, and temporary files
+data/
+.cache/
+checkpoints/
+*.ckpt
+*.pth
+*.pt
+tmp/
+*.tmp
+*.log
