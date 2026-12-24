@@ -22,3 +22,13 @@ checkpoints/
 tmp/
 *.tmp
 *.log
+
+# Homework 4 local inputs and outputs
+!/.env.example
+*.xlsx
+*.xls
+split144.json
+results/
+*.jsonl
+*.csv
+/hw4/test_hw4.py
