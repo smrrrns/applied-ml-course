@@ -1,14 +1,14 @@
-"""Compare head-only training with progressive unfreezing."""
+"""Train completely unfrozen image classification models."""
 
 from collections.abc import Callable
-from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import perf_counter
 
 import torch
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, TensorDataset
-
-from fashion_models import Baseline
 
 
 @dataclass(frozen=True)
@@ -47,7 +47,9 @@ def evaluate(
     loss_fn = nn.CrossEntropyLoss(reduction="sum")
     total_loss = 0.0
     correct = 0
+    device = next(model.parameters()).device
     for images, labels in loader:
+        images, labels = images.to(device), labels.to(device)
         logits = model(images)
         total_loss += loss_fn(logits, labels).item()
         correct += (logits.argmax(dim=1) == labels).sum().item()
@@ -55,76 +57,96 @@ def evaluate(
     return total_loss / n, correct / n
 
 
-def run_finetuning(
-    architecture: str,
-    baseline: Baseline,
-    train: tuple[Tensor, Tensor],
+def run_full_finetuning(
+    model: nn.Sequential,
+    epoch_data: Callable[[int], tuple[Tensor, Tensor]],
     validation: tuple[Tensor, Tensor],
     settings: FineTuneSettings,
-    unfreeze: bool,
-    get_blocks: Callable[[nn.Module, str], tuple[nn.Module, ...]],
-) -> tuple[list[EpochResult], list[nn.Module]]:
-    """Continue baseline training with matched head-only and thawed runs."""
-    backbone = deepcopy(baseline.backbone)
-    head = deepcopy(baseline.head)
-    blocks = get_blocks(backbone, architecture)
-    if unfreeze:
-        model = nn.Sequential(backbone, head)
-    else:
-        # Frozen features are identical across epochs in the control run.
-        model = head
-        train = baseline.train_features, train[1]
-        validation = baseline.val_features, validation[1]
+    device: torch.device,
+    checkpoint: Path,
+    run_signature: str,
+) -> list[EpochResult]:
+    """Train every parameter and resume from the last completed epoch."""
+    model.to(device, memory_format=torch.channels_last).requires_grad_(True)
+    backbone, head = model
+    optimizer = torch.optim.AdamW([
+        {"params": head.parameters(), "lr": settings.head_lr},
+        {"params": backbone.parameters(), "lr": settings.block_lr},
+    ])
+    parameters = tuple(model.parameters())
+    optimized = [
+        p for group in optimizer.param_groups for p in group["params"]
+    ]
+    if not all(p.requires_grad for p in parameters) or (
+        len(optimized) != len(parameters)
+        or {id(p) for p in optimized} != {id(p) for p in parameters}
+    ):
+        raise RuntimeError("The optimizer must cover every model parameter")
+    trainable = sum(p.numel() for p in parameters)
 
-    loss_fn = nn.CrossEntropyLoss()
-    generator = torch.Generator().manual_seed(settings.seed)
-    loader = DataLoader(
-        TensorDataset(*train), batch_size=settings.batch_size, shuffle=True,
-        generator=generator,
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, factor=settings.plateau_factor, patience=0
     )
+    loss_fn = nn.CrossEntropyLoss()
     history = []
-    checkpoints = []
-    val_loss, _ = evaluate(model, validation, settings.batch_size)
-    for stage in range(1, len(blocks) + 1):
-        decay = settings.stage_decay ** (stage - 1)
-        groups = [{"params": head.parameters(),
-                   "lr": settings.head_lr * decay}]
-        if unfreeze:
-            blocks[stage - 1].requires_grad_(True)
-            groups.append({
-                "params": [
-                    p for p in backbone.parameters() if p.requires_grad
-                ],
-                "lr": settings.block_lr * decay,
-            })
-        # Reset optimizer state for both runs at each new stage.
-        optimizer = torch.optim.AdamW(groups)
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer, factor=settings.plateau_factor, patience=0
+    if checkpoint.is_file():
+        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        if state["signature"] != run_signature:
+            raise ValueError(f"Experiment settings mismatch in {checkpoint}")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        history = [EpochResult(**row) for row in state["history"]]
+
+    epochs = 2 * settings.epochs_per_stage
+    for index in range(len(history), epochs):
+        started = perf_counter()
+        stage, epoch = divmod(index, settings.epochs_per_stage)
+        if index == settings.epochs_per_stage:
+            # Keep the trained weights and optimizer state at the switch.
+            for group in optimizer.param_groups:
+                group["lr"] *= settings.stage_decay
+        torch.manual_seed(settings.seed + index)
+        loader = DataLoader(
+            TensorDataset(*epoch_data(index)), batch_size=settings.batch_size,
+            shuffle=True,
+            generator=torch.Generator().manual_seed(settings.seed + index),
         )
-        scheduler.step(val_loss)
-        trainable = sum(p.numel() for p in model.parameters()
-                        if p.requires_grad)
-        for epoch in range(1, settings.epochs_per_stage + 1):
-            # Keep batch-normalization statistics fixed during fine-tuning.
-            backbone.eval()
-            head.train()
-            rates = [float(group["lr"]) for group in optimizer.param_groups]
-            for inputs, labels in loader:
-                optimizer.zero_grad()
-                loss = loss_fn(model(inputs), labels)
-                loss.backward()
-                optimizer.step()
-            val_loss, accuracy = evaluate(
-                model, validation, settings.batch_size
-            )
-            history.append(EpochResult(
-                stage, epoch, val_loss, accuracy, rates[0],
-                rates[1] if unfreeze else None, trainable,
-            ))
-            scheduler.step(val_loss)
-        snapshot = deepcopy(model)
-        if not unfreeze:
-            snapshot = nn.Sequential(deepcopy(backbone), snapshot)
-        checkpoints.append(snapshot.eval())
-    return history, checkpoints
+        model.train()
+        rates = [float(group["lr"]) for group in optimizer.param_groups]
+        for batch, (images, labels) in enumerate(loader):
+            optimizer.zero_grad(set_to_none=True)
+            images = images.to(device, memory_format=torch.channels_last)
+            loss = loss_fn(model(images), labels.to(device))
+            loss.backward()
+            if batch == 0 and any(p.grad is None for p in parameters):
+                raise RuntimeError("A model parameter received no gradient")
+            optimizer.step()
+
+        loss, accuracy = evaluate(model, validation, settings.batch_size)
+        history.append(EpochResult(
+            stage + 1, epoch + 1, loss, accuracy, *rates, trainable
+        ))
+        scheduler.step(loss)
+        state = {
+            "signature": run_signature,
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "history": [asdict(row) for row in history],
+        }
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=checkpoint.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            torch.save(state, temporary)
+            temporary.replace(checkpoint)
+        finally:
+            temporary.unlink(missing_ok=True)
+        print(
+            f"{checkpoint.stem} | {index + 1}/{epochs} | "
+            f"val={accuracy:.4f} | {perf_counter() - started:.1f} s",
+            flush=True,
+        )
+    model.eval()
+    return history
